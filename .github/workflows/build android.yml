@@ -37,11 +37,10 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Instalar componentes do SDK / CMake
+        # O runner ubuntu-latest já vem com o Android SDK (ANDROID_HOME) e o sdkmanager.
         run: |
+          yes | sdkmanager --licenses > /dev/null || true
           sdkmanager --install \
             "platform-tools" \
             "platforms;android-36" \
