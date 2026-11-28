@@ -1,0 +1,121 @@
+name: Build APK (GrapheneOS Messaging)
+
+# Salve como: .github/workflows/build-apk.yml (no SEU fork do repositório)
+# O repositório original já tem um build.yml, por isso este arquivo tem outro nome.
+
+on:
+  # Botão "Run workflow" na aba Actions
+  workflow_dispatch:
+    inputs:
+      min_sdk:
+        description: "Sobrescrever minSdk para rodar em Androids mais antigos (ex: 26). Vazio = manter o valor original."
+        required: false
+        default: ""
+  # Ao criar uma tag (ex: v1.0), publica o APK numa Release
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write # necessário só para criar a Release
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout (com submódulos)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive # giflib, libphonenumber, chips e vcard são submódulos
+          fetch-depth: 1
+
+      - name: JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Instalar componentes do SDK / CMake
+        run: |
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;36.1.0" \
+            "cmake;3.22.1"
+
+      - name: Gradle (cache)
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ajustar minSdk (opcional)
+        if: ${{ inputs.min_sdk != '' }}
+        env:
+          MIN_SDK: ${{ inputs.min_sdk }}
+        run: |
+          set -euo pipefail
+          [[ "$MIN_SDK" =~ ^[0-9]+$ ]] || { echo "min_sdk deve ser numérico"; exit 1; }
+          sed -i -E "s/(minSdk(Version)?[[:space:]]*=[[:space:]]*)[0-9]+/\1${MIN_SDK}/" app/build.gradle.kts
+          echo "--- minSdk/targetSdk após o ajuste ---"
+          grep -nE "minSdk|targetSdk" app/build.gradle.kts
+
+      - name: Compilar (release)
+        run: ./gradlew --no-daemon assembleRelease
+
+      - name: Alinhar e assinar o APK
+        env:
+          # Opcional: configure estes 4 secrets no repositório para ter sempre a MESMA chave
+          # (necessário para o app poder ser atualizado por cima numa versão nova).
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)"
+          IN="$(ls app/build/outputs/apk/release/*.apk | head -n1)"
+          KS="$RUNNER_TEMP/release.jks"
+          echo "APK de entrada: $IN"
+          echo "build-tools: $BT"
+
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$KS"
+          else
+            echo "::warning::Sem keystore nos secrets: gerando uma chave temporária. Cada build terá uma chave diferente e não poderá atualizar a versão anterior."
+            export KEYSTORE_PASSWORD="temporaria123"
+            export KEY_PASSWORD="$KEYSTORE_PASSWORD"
+            export KEY_ALIAS="messaging"
+            keytool -genkeypair -keystore "$KS" -alias "$KEY_ALIAS" \
+              -keyalg RSA -keysize 4096 -validity 10000 \
+              -storepass "$KEYSTORE_PASSWORD" -keypass "$KEY_PASSWORD" \
+              -dname "CN=Messaging Build"
+          fi
+
+          "$BT/zipalign" -f -p 4 "$IN" "$RUNNER_TEMP/aligned.apk"
+
+          "$BT/apksigner" sign \
+            --ks "$KS" \
+            --ks-key-alias "${KEY_ALIAS:-messaging}" \
+            --ks-pass env:KEYSTORE_PASSWORD \
+            --key-pass env:KEY_PASSWORD \
+            --out Messaging-release.apk \
+            "$RUNNER_TEMP/aligned.apk"
+
+          "$BT/apksigner" verify --print-certs Messaging-release.apk
+
+      - name: Enviar APK como artefato
+        uses: actions/upload-artifact@v4
+        with:
+          name: Messaging-apk
+          path: Messaging-release.apk
+          if-no-files-found: error
+
+      - name: Publicar Release (somente em tags)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: Messaging-release.apk
